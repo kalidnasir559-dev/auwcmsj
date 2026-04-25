@@ -246,10 +246,56 @@ const User = mongoose.model('User', userSchema);
 
 const announcementSchema = new mongoose.Schema({
     key: { type: String, required: true, unique: true, default: 'dashboard-announcement' },
-    content: { type: String, default: '' }
+    content: { type: String, default: '' },
+    title: { type: String, default: 'Dashboard Announcement' },
+    type: { type: String, enum: ['info', 'warning', 'success', 'error'], default: 'info' },
+    priority: { type: Number, default: 1, min: 1, max: 5 },
+    isActive: { type: Boolean, default: true },
+    scheduledFor: { type: Date, default: null },
+    expiresAt: { type: Date, default: null },
+    author: { type: String, default: 'Admin' },
+    tags: [{ type: String, trim: true }]
 }, { timestamps: true });
 
 const Announcement = mongoose.model('Announcement', announcementSchema);
+
+// Enhanced announcement history schema
+const announcementHistorySchema = new mongoose.Schema({
+    announcementId: { type: mongoose.Schema.Types.ObjectId, required: true, ref: 'Announcement' },
+    content: { type: String, required: true },
+    title: { type: String, required: true },
+    type: { type: String, required: true },
+    priority: { type: Number, required: true },
+    isActive: { type: Boolean, required: true },
+    scheduledFor: { type: Date, default: null },
+    expiresAt: { type: Date, default: null },
+    author: { type: String, required: true },
+    tags: [{ type: String, trim: true }],
+    action: { type: String, enum: ['created', 'updated', 'deleted'], required: true },
+    previousContent: { type: String, default: null }
+}, { timestamps: true });
+
+const AnnouncementHistory = mongoose.model('AnnouncementHistory', announcementHistorySchema);
+
+// Admin to User Message Schema
+const adminUserMessageSchema = new mongoose.Schema({
+    senderId: { type: String, required: true, ref: 'User' }, // Admin ID
+    recipientId: { type: String, required: true, ref: 'User' }, // User ID
+    recipientName: { type: String, required: true }, // User's name for display
+    recipientEmail: { type: String, required: true }, // User's email
+    subject: { type: String, required: true, trim: true },
+    message: { type: String, required: true, trim: true },
+    type: { type: String, enum: ['info', 'warning', 'success', 'error', 'general'], default: 'general' },
+    priority: { type: Number, default: 1, min: 1, max: 5 },
+    isRead: { type: Boolean, default: false },
+    readAt: { type: Date, default: null },
+    senderName: { type: String, required: true }, // Admin's name
+    replyTo: { type: String, default: null }, // If this is a reply to another message
+    attachments: [{ type: String }], // File paths if any
+    tags: [{ type: String, trim: true }]
+}, { timestamps: true });
+
+const AdminUserMessage = mongoose.model('AdminUserMessage', adminUserMessageSchema);
 
 const adminMessageSchema = new mongoose.Schema({
     senderStudentId: { type: String, required: true, trim: true },
@@ -597,11 +643,30 @@ app.get('/api/csrf-token', csrfProtection, (req, res) => {
     res.json({ csrfToken: token });
 });
 
+// Get current active announcement
 app.get('/api/announcement', async (req, res) => {
     try {
-        const announcement = await Announcement.findOne({ key: 'dashboard-announcement' }).lean();
+        const now = new Date();
+        const announcement = await Announcement.findOne({ 
+            key: 'dashboard-announcement',
+            isActive: true,
+            $or: [
+                { scheduledFor: null },
+                { scheduledFor: { $lte: now } }
+            ],
+            $or: [
+                { expiresAt: null },
+                { expiresAt: { $gt: now } }
+            ]
+        }).lean();
+        
         res.status(200).json({
             content: announcement?.content || '',
+            title: announcement?.title || 'Dashboard Announcement',
+            type: announcement?.type || 'info',
+            priority: announcement?.priority || 1,
+            author: announcement?.author || 'Admin',
+            tags: announcement?.tags || [],
             updatedAt: announcement?.updatedAt || null
         });
     } catch (err) {
@@ -609,8 +674,39 @@ app.get('/api/announcement', async (req, res) => {
     }
 });
 
+// Get all announcements (admin only)
+app.get('/api/admin/announcements', authenticate, authorizeRole('admin'), async (req, res) => {
+    try {
+        const announcements = await Announcement.find({}).sort({ priority: -1, updatedAt: -1 });
+        res.status(200).json(announcements);
+    } catch (err) {
+        res.status(500).json({ message: 'Could not load announcements.' });
+    }
+});
+
+// Get announcement history
+app.get('/api/admin/announcements/history', authenticate, authorizeRole('admin'), async (req, res) => {
+    try {
+        const history = await AnnouncementHistory.find({})
+            .populate('announcementId', 'key title')
+            .sort({ createdAt: -1 })
+            .limit(50);
+        res.status(200).json(history);
+    } catch (err) {
+        res.status(500).json({ message: 'Could not load announcement history.' });
+    }
+});
+
+// Update announcement (enhanced)
 app.put('/api/admin/announcement', authenticate, authorizeRole('admin'), [
-    body('content').trim().notEmpty().withMessage('Announcement content is required.').escape()
+    body('content').trim().notEmpty().withMessage('Announcement content is required.').escape(),
+    body('title').trim().optional(),
+    body('type').optional().isIn(['info', 'warning', 'success', 'error']),
+    body('priority').optional().isInt({ min: 1, max: 5 }),
+    body('isActive').optional().isBoolean(),
+    body('scheduledFor').optional().isISO8601(),
+    body('expiresAt').optional().isISO8601(),
+    body('tags').optional().isArray()
 ], async (req, res) => {
     const errors = validationResult(req);
     if (!errors.isEmpty()) {
@@ -618,19 +714,303 @@ app.put('/api/admin/announcement', authenticate, authorizeRole('admin'), [
     }
 
     try {
+        const { content, title, type, priority, isActive, scheduledFor, expiresAt, tags } = req.body;
+        
+        // Get existing announcement for history
+        const existingAnnouncement = await Announcement.findOne({ key: 'dashboard-announcement' });
+        
+        // Update or create announcement
         const announcement = await Announcement.findOneAndUpdate(
             { key: 'dashboard-announcement' },
-            { content: req.body.content },
+            { 
+                content,
+                title: title || 'Dashboard Announcement',
+                type: type || 'info',
+                priority: priority || 1,
+                isActive: isActive !== undefined ? isActive : true,
+                scheduledFor: scheduledFor ? new Date(scheduledFor) : null,
+                expiresAt: expiresAt ? new Date(expiresAt) : null,
+                author: req.user?.name || 'Admin',
+                tags: tags || []
+            },
             { new: true, upsert: true, setDefaultsOnInsert: true }
         );
 
+        // Create history entry
+        const action = existingAnnouncement ? 'updated' : 'created';
+        await AnnouncementHistory.create({
+            announcementId: announcement._id,
+            content,
+            title: title || 'Dashboard Announcement',
+            type: type || 'info',
+            priority: priority || 1,
+            isActive: isActive !== undefined ? isActive : true,
+            scheduledFor: scheduledFor ? new Date(scheduledFor) : null,
+            expiresAt: expiresAt ? new Date(expiresAt) : null,
+            author: req.user?.name || 'Admin',
+            tags: tags || [],
+            action,
+            previousContent: existingAnnouncement?.content || null
+        });
+
         res.status(200).json({
-            message: 'Announcement updated successfully.',
-            content: announcement.content,
-            updatedAt: announcement.updatedAt
+            message: `Announcement ${action} successfully.`,
+            announcement: {
+                content: announcement.content,
+                title: announcement.title,
+                type: announcement.type,
+                priority: announcement.priority,
+                isActive: announcement.isActive,
+                scheduledFor: announcement.scheduledFor,
+                expiresAt: announcement.expiresAt,
+                author: announcement.author,
+                tags: announcement.tags,
+                updatedAt: announcement.updatedAt
+            }
         });
     } catch (err) {
+        console.error('Announcement update error:', err);
         res.status(500).json({ message: 'Announcement update failed.' });
+    }
+});
+
+// Delete announcement
+app.delete('/api/admin/announcement/:id', authenticate, authorizeRole('admin'), async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        const announcement = await Announcement.findByIdAndDelete(id);
+        if (!announcement) {
+            return res.status(404).json({ message: 'Announcement not found.' });
+        }
+
+        // Create history entry
+        await AnnouncementHistory.create({
+            announcementId: announcement._id,
+            content: announcement.content,
+            title: announcement.title,
+            type: announcement.type,
+            priority: announcement.priority,
+            isActive: announcement.isActive,
+            scheduledFor: announcement.scheduledFor,
+            expiresAt: announcement.expiresAt,
+            author: announcement.author,
+            tags: announcement.tags,
+            action: 'deleted',
+            previousContent: null
+        });
+
+        res.status(200).json({ message: 'Announcement deleted successfully.' });
+    } catch (err) {
+        res.status(500).json({ message: 'Announcement deletion failed.' });
+    }
+});
+
+// Admin to User Messaging API Endpoints
+
+// Send message from admin to user
+app.post('/api/admin/send-message', authenticate, authorizeRole('admin'), [
+    body('recipientId').trim().notEmpty().withMessage('Recipient ID is required.'),
+    body('subject').trim().notEmpty().withMessage('Subject is required.').escape(),
+    body('message').trim().notEmpty().withMessage('Message is required.').escape(),
+    body('type').optional().isIn(['info', 'warning', 'success', 'error', 'general']),
+    body('priority').optional().isInt({ min: 1, max: 5 }),
+    body('tags').optional().isArray()
+], async (req, res) => {
+    const errors = validationResult(req);
+    if (!errors.isEmpty()) {
+        return res.status(400).json({ errors: errors.array() });
+    }
+
+    try {
+        const { recipientId, subject, message, type = 'general', priority = 1, tags = [] } = req.body;
+        
+        // Get recipient user info
+        const recipient = await User.findOne({ universityId: recipientId });
+        if (!recipient) {
+            return res.status(404).json({ message: 'Recipient user not found.' });
+        }
+
+        // Create admin message
+        const adminMessage = await AdminUserMessage.create({
+            senderId: req.user.id || 'admin',
+            recipientId: recipient.universityId,
+            recipientName: recipient.name,
+            recipientEmail: recipient.email,
+            subject,
+            message,
+            type,
+            priority,
+            senderName: req.user.name || 'Administrator',
+            tags
+        });
+
+        // Send email notification (optional - if email is configured)
+        try {
+            await transporter.sendMail({
+                from: process.env.EMAIL_USER,
+                to: recipient.email,
+                subject: `AUWCMSJ Message: ${subject}`,
+                html: `
+                    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+                        <h2 style="color: #064e3b;">New Message from AUWCMSJ Administrator</h2>
+                        <div style="background: #f8fafc; padding: 20px; border-radius: 8px; margin: 20px 0;">
+                            <h3 style="color: #1f2937; margin-bottom: 10px;">${subject}</h3>
+                            <p style="color: #4b5563; line-height: 1.6;">${message}</p>
+                        </div>
+                        <p style="color: #6b7280; font-size: 14px;">
+                            This message was sent by ${req.user.name || 'Administrator'}<br>
+                            Priority: ${priority}/5 | Type: ${type}
+                        </p>
+                        <hr style="margin: 20px 0; border: none; border-top: 1px solid #e5e7eb;">
+                        <p style="color: #9ca3af; font-size: 12px;">
+                            This is an automated message from AUWCMSJ. Please do not reply to this email.
+                        </p>
+                    </div>
+                `
+            });
+        } catch (emailError) {
+            console.error('Failed to send email notification:', emailError);
+            // Continue even if email fails
+        }
+
+        res.status(201).json({
+            message: 'Message sent successfully.',
+            messageId: adminMessage._id,
+            recipientName: recipient.name
+        });
+    } catch (err) {
+        console.error('Send message error:', err);
+        res.status(500).json({ message: 'Failed to send message.' });
+    }
+});
+
+// Get all users for messaging dropdown
+app.get('/api/admin/users-list', authenticate, authorizeRole('admin'), async (req, res) => {
+    try {
+        const users = await User.find({ role: 'student' })
+            .select('universityId name email status')
+            .sort({ name: 1 });
+        
+        res.status(200).json(users);
+    } catch (err) {
+        res.status(500).json({ message: 'Failed to load users list.' });
+    }
+});
+
+// Get sent messages by admin
+app.get('/api/admin/sent-messages', authenticate, authorizeRole('admin'), async (req, res) => {
+    try {
+        const { page = 1, limit = 20, search = '' } = req.query;
+        const skip = (page - 1) * limit;
+
+        let query = { senderId: req.user.id || 'admin' };
+        if (search) {
+            query.$or = [
+                { subject: { $regex: search, $options: 'i' } },
+                { message: { $regex: search, $options: 'i' } },
+                { recipientName: { $regex: search, $options: 'i' } }
+            ];
+        }
+
+        const messages = await AdminUserMessage.find(query)
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(parseInt(limit));
+
+        const total = await AdminUserMessage.countDocuments(query);
+
+        res.status(200).json({
+            messages,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            }
+        });
+    } catch (err) {
+        res.status(500).json({ message: 'Failed to load sent messages.' });
+    }
+});
+
+// Get messages for user
+app.get('/api/user/messages', authenticate, async (req, res) => {
+    try {
+        const { page = 1, limit = 20, unread = false } = req.query;
+        const skip = (page - 1) * limit;
+
+        let query = { recipientId: req.user.id };
+        if (unread === 'true') {
+            query.isRead = false;
+        }
+
+        const messages = await AdminUserMessage.find(query)
+            .sort({ priority: -1, createdAt: -1 })
+            .skip(skip)
+            .limit(parseInt(limit));
+
+        const total = await AdminUserMessage.countDocuments(query);
+        const unreadCount = await AdminUserMessage.countDocuments({ recipientId: req.user.id, isRead: false });
+
+        res.status(200).json({
+            messages,
+            pagination: {
+                page: parseInt(page),
+                limit: parseInt(limit),
+                total,
+                pages: Math.ceil(total / limit)
+            },
+            unreadCount
+        });
+    } catch (err) {
+        res.status(500).json({ message: 'Failed to load messages.' });
+    }
+});
+
+// Mark message as read
+app.put('/api/user/messages/:id/read', authenticate, async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        const message = await AdminUserMessage.findOneAndUpdate(
+            { _id: id, recipientId: req.user.id },
+            { isRead: true, readAt: new Date() },
+            { new: true }
+        );
+
+        if (!message) {
+            return res.status(404).json({ message: 'Message not found.' });
+        }
+
+        res.status(200).json({ message: 'Message marked as read.' });
+    } catch (err) {
+        res.status(500).json({ message: 'Failed to mark message as read.' });
+    }
+});
+
+// Delete message (admin or recipient)
+app.delete('/api/messages/:id', authenticate, async (req, res) => {
+    try {
+        const { id } = req.params;
+        
+        let query = { _id: id };
+        
+        // Allow admin to delete their sent messages or user to delete their received messages
+        if (req.user.role === 'admin') {
+            query.senderId = req.user.id || 'admin';
+        } else {
+            query.recipientId = req.user.id;
+        }
+
+        const message = await AdminUserMessage.findOneAndDelete(query);
+        if (!message) {
+            return res.status(404).json({ message: 'Message not found or no permission to delete.' });
+        }
+
+        res.status(200).json({ message: 'Message deleted successfully.' });
+    } catch (err) {
+        res.status(500).json({ message: 'Failed to delete message.' });
     }
 });
 
