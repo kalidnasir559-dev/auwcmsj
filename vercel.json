@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "builds": [
+    {
+      "src": "dashbaord/server.js",
+      "use": "@vercel/node"
+    },
+    {
+      "src": "dashbaord/**/*",
+      "use": "@vercel/static"
+    }
+  ],
+  "routes": [
+    {
+      "src": "/api/(.*)",
+      "dest": "/dashbaord/server.js"
+    },
+    {
+      "src": "/(.*)",
+      "dest": "/dashbaord/$1"
+    }
+  ],
+  "env": {
+    "NODE_ENV": "production"
+  },
+  "functions": {
+    "dashbaord/server.js": {
+      "maxDuration": 30
+    }
+  }
+}

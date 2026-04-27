@@ -87,19 +87,12 @@ function isAllowedOrigin(origin) {
     return false;
 }
 
+// Temporary: Allow all origins for development
 app.use(cors({
-    origin(origin, callback) {
-        if (isAllowedOrigin(origin)) {
-            callback(null, true);
-            return;
-        }
-
-        console.log("CORS Denied for:", origin);
-        callback(new Error('CORS origin denied'));
-    },
+    origin: "*",
     credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token']
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'HEAD'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-CSRF-Token', 'X-Requested-With']
 }));
 
 const generalLimiter = rateLimit({
@@ -1373,8 +1366,9 @@ app.put('/api/admin/approve', authenticate, authorizeRole('admin'), async (req, 
             }
         });
         
+        let notification;
         try {
-            const notification = await createNotification({
+            notification = await createNotification({
                 recipientRole: 'student',
                 recipientStudentId: studentId,
                 title: 'Registration Approved - Login Credentials',
@@ -1408,7 +1402,7 @@ app.put('/api/admin/approve', authenticate, authorizeRole('admin'), async (req, 
                 role: user.role
             },
             passwordSent: true,
-            notificationId: notification._id
+            notificationId: notification ? notification._id : null
         };
         
         console.log('Sending response:', response);
